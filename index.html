@@ -85,9 +85,6 @@
       right: 20px;
       z-index: 1055;
     }
-    .offcanvas {
-      backdrop-filter: blur(5px);
-    }
     @media (max-width: 576px) {
       .balance-display {
         font-size: 1.8rem;
@@ -140,7 +137,7 @@
           <div class="rate-display d-inline-block mt-2">
             <span id="rubPerEth">—</span> RUB/ETH
           </div>
-          <div class="mt-2 small text-muted" id="rateSource">Источник: Chainlink + ЦБ РФ</div>
+          <div class="mt-2 small text-muted">Источник: Chainlink + ЦБ РФ (владелец обновляет курс USD/RUB)</div>
         </div>
       </div>
     </div>
@@ -204,7 +201,7 @@
             <input type="number" id="newUsdRubRate" class="form-control" placeholder="96.5" step="0.01">
             <button class="btn btn-primary" id="updateRateBtn">Обновить</button>
           </div>
-          <small class="text-muted">8 decimals: 96.5 → 9650000000</small>
+          <small class="text-muted">Введите значение, например 96.5 (конвертируется в 9650000000)</small>
         </div>
       </div>
     </div>
@@ -213,8 +210,7 @@
   <!-- Скрипты -->
   <script src="https://cdn.jsdelivr.net/npm/ethers@6.7.1/dist/ethers.umd.min.js"></script>
   <script>
-    // ---------- КОНФИГУРАЦИЯ ----------
-    const CONTRACT_ADDRESS = "0x3Af4828a9923Be5032309Fa3C32d493D2A9a2144"; // ⚠️ замените
+    const CONTRACT_ADDRESS = "0x3Af4828a9923Be5032309Fa3C32d493D2A9a2144"; // адрес контракта
     const CONTRACT_ABI = [
       "function balanceOf(address) view returns (uint256)",
       "function transfer(address to, uint256 amount) returns (bool)",
@@ -227,11 +223,12 @@
       "function setUsdRubRate(uint256 newRate)"
     ];
 
+    const LOG_SERVER_URL = 'http://localhost:3001/log'; // Сервер логирования
+
     // Глобальные переменные
     let provider, signer, contract, userAddress;
     let currentRateWei = 0n; // курс wei за 1 RUB
 
-    // DOM элементы
     const connectBtn = document.getElementById('connectWalletBtn');
     const connectText = document.getElementById('connectText');
     const disconnectBtn = document.getElementById('disconnectBtn');
@@ -243,7 +240,7 @@
     const rubPerEthEl = document.getElementById('rubPerEth');
     const ownerPanel = document.getElementById('ownerPanel');
 
-    // ---------- УВЕДОМЛЕНИЯ ----------
+    // Уведомления
     function showToast(message, type = 'info') {
       const container = document.getElementById('toastContainer');
       const toast = document.createElement('div');
@@ -261,20 +258,35 @@
       setTimeout(() => toast.remove(), 5000);
     }
 
-    // ---------- АВТОПОДКЛЮЧЕНИЕ ----------
+    // Логирование
+    async function logAction(action, amount = null, txHash = null, details = null) {
+      if (!userAddress) return;
+      try {
+        await fetch(LOG_SERVER_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            user: userAddress,
+            action: action,
+            amount: amount,
+            txHash: txHash,
+            details: details
+          })
+        });
+      } catch (err) {
+        console.warn('Не удалось сохранить лог в БД:', err);
+      }
+    }
+
     async function tryAutoConnect() {
       if (!window.ethereum) return;
-      // Проверяем, был ли ранее подключен кошелёк
       const wasConnected = localStorage.getItem('walletConnected') === 'true';
       if (!wasConnected) return;
-
       try {
-        // Пытаемся восстановить аккаунты (тихо)
         const accounts = await window.ethereum.request({ method: 'eth_accounts' });
         if (accounts.length > 0) {
           await fullConnect(accounts[0]);
         } else {
-          // Если MetaMask заблокирован или нет разрешения, сбрасываем флаг
           localStorage.removeItem('walletConnected');
         }
       } catch (err) {
@@ -283,14 +295,12 @@
       }
     }
 
-    // ---------- ПОЛНОЕ ПОДКЛЮЧЕНИЕ ----------
     async function fullConnect(selectedAddress = null) {
       if (!window.ethereum) {
         alert('Установите MetaMask!');
         return;
       }
 
-      // Запрашиваем доступ, если не передан адрес
       let accounts;
       if (selectedAddress) {
         accounts = [selectedAddress];
@@ -306,11 +316,10 @@
       contract = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, signer);
       localStorage.setItem('walletConnected', 'true');
 
-      // Обновление UI
       updateUIAfterConnect();
       await refreshData();
 
-      // Слушатели событий MetaMask
+      // Подписка на смену аккаунта/сети
       window.ethereum.on('accountsChanged', handleAccountsChanged);
       window.ethereum.on('chainChanged', () => window.location.reload());
 
@@ -330,7 +339,6 @@
       disconnectBtn.classList.remove('d-none');
       accountDisplay.classList.remove('d-none');
       accountDisplay.textContent = `${userAddress.slice(0,6)}...${userAddress.slice(-4)}`;
-      // Определение сети
       window.ethereum.request({ method: 'eth_chainId' }).then(chainId => {
         const net = chainId === '0xaa36a7' ? 'Sepolia' : chainId === '0x1' ? 'Mainnet' : 'Локальная';
         networkBadge.textContent = net;
@@ -356,38 +364,27 @@
 
     async function handleAccountsChanged(accounts) {
       if (accounts.length === 0) {
-        // Пользователь отключил кошелек
         await disconnect();
       } else {
-        // Сменился аккаунт – переподключаемся
         await fullConnect(accounts[0]);
       }
     }
 
-    // ---------- ОБНОВЛЕНИЕ ДАННЫХ ----------
     async function refreshData() {
       if (!contract || !userAddress) return;
       try {
-        // Баланс DRUB
         const balance = await contract.balanceOf(userAddress);
         drubBalanceEl.textContent = parseFloat(ethers.formatUnits(balance, 18)).toFixed(2);
-        
-        // Курс
+
         currentRateWei = await contract.getRubleRate();
         const ethPerRub = parseFloat(ethers.formatUnits(currentRateWei, 18));
         ethPerRubEl.textContent = ethPerRub.toFixed(12);
         const rubPerEth = (1 / ethPerRub).toFixed(2);
         rubPerEthEl.textContent = Number(rubPerEth).toLocaleString();
-        
-        // Оценка USD стоимости баланса (через курс ETH/USD ~2000 для примера, но можно вытаскивать из оракула)
-        // Здесь упрощенно: DRUB привязан 1:1 к рублю, пересчитаем в USD по курсу 96.5
+
         const drubBalanceNum = parseFloat(ethers.formatUnits(balance, 18));
-        const response = await fetch('https://www.cbr-xml-daily.ru/daily_json.js');
-        const data = await response.json();
-        const usdRub = data.Valute.USD.Value;
-        const usdEquivalent = (drubBalanceNum / usdRub).toFixed(2); // примерный курс
+        const usdEquivalent = (drubBalanceNum / 96.5).toFixed(2);
         drubUsdValueEl.textContent = `≈ $${usdEquivalent}`;
-        
       } catch (err) {
         console.error(err);
         ethPerRubEl.textContent = 'ошибка';
@@ -395,7 +392,6 @@
       }
     }
 
-    // ---------- ОЦЕНКИ ПОКУПКИ/ПРОДАЖИ ----------
     document.getElementById('buyEthInput').addEventListener('input', async () => {
       const ethVal = parseFloat(document.getElementById('buyEthInput').value);
       if (isNaN(ethVal) || ethVal <= 0 || currentRateWei === 0n) {
@@ -416,7 +412,7 @@
       document.getElementById('sellEstimate').textContent = ethers.formatEther(ethAmount);
     });
 
-    // ---------- ОБРАБОТЧИКИ КНОПОК ----------
+    // Покупка
     document.getElementById('buyBtn').addEventListener('click', async () => {
       if (!contract) return showToast('Подключите кошелёк', 'error');
       const ethVal = document.getElementById('buyEthInput').value;
@@ -427,11 +423,13 @@
         await tx.wait();
         showToast('Успешно куплено DRUB!', 'success');
         await refreshData();
+        logAction('buy', `${ethVal} ETH`, tx.hash, `DRUB куплены по курсу ${ethers.formatUnits(currentRateWei, 18)} ETH/RUB`);
       } catch (e) {
         showToast(`Ошибка: ${e.reason || e.message}`, 'error');
       }
     });
 
+    // Продажа
     document.getElementById('sellBtn').addEventListener('click', async () => {
       if (!contract) return showToast('Подключите кошелёк', 'error');
       const drubVal = document.getElementById('sellDrubInput').value;
@@ -442,11 +440,13 @@
         await tx.wait();
         showToast('ETH получены!', 'success');
         await refreshData();
+        logAction('sell', `${drubVal} DRUB`, tx.hash, `ETH получены за продажу DRUB`);
       } catch (e) {
         showToast(`Ошибка: ${e.reason || e.message}`, 'error');
       }
     });
 
+    // Перевод
     document.getElementById('transferBtn').addEventListener('click', async () => {
       if (!contract) return showToast('Подключите кошелёк', 'error');
       const to = document.getElementById('transferRecipient').value.trim();
@@ -459,12 +459,13 @@
         await tx.wait();
         showToast('Перевод успешен!', 'success');
         await refreshData();
+        logAction('transfer', `${amount} DRUB`, tx.hash, `Получатель: ${to}`);
       } catch (e) {
         showToast(`Ошибка: ${e.reason || e.message}`, 'error');
       }
     });
 
-    // Владелец: минт
+    // Минт (владелец)
     document.getElementById('mintBtn').addEventListener('click', async () => {
       if (!contract) return;
       const amount = document.getElementById('mintAmount').value;
@@ -474,12 +475,13 @@
         await tx.wait();
         showToast('Минт выполнен', 'success');
         await refreshData();
+        logAction('mint', `${amount} DRUB`, tx.hash, `Минт на себя`);
       } catch (e) {
         showToast(`Ошибка минта: ${e.reason || e.message}`, 'error');
       }
     });
 
-    // Владелец: сжигание
+    // Сжигание (владелец)
     document.getElementById('burnBtn').addEventListener('click', async () => {
       if (!contract) return;
       const addr = document.getElementById('burnAddress').value.trim();
@@ -491,12 +493,13 @@
         await tx.wait();
         showToast('Сжигание выполнено', 'success');
         await refreshData();
+        logAction('burn', `${amount} DRUB`, tx.hash, `Сжигание с адреса ${addr}`);
       } catch (e) {
         showToast(`Ошибка сжигания: ${e.reason || e.message}`, 'error');
       }
     });
 
-    // Владелец: обновление курса USD/RUB
+    // Обновление курса (владелец)
     document.getElementById('updateRateBtn').addEventListener('click', async () => {
       if (!contract) return;
       const rateInput = document.getElementById('newUsdRubRate').value;
@@ -507,6 +510,7 @@
         await tx.wait();
         showToast('Курс USD/RUB обновлён', 'success');
         await refreshData();
+        logAction('updateRate', rateInput, tx.hash, `Новый курс USD/RUB: ${rateInput}`);
       } catch (e) {
         showToast(`Ошибка: ${e.reason || e.message}`, 'error');
       }
@@ -520,10 +524,7 @@
       await disconnect();
     });
 
-    // ---------- ЗАПУСК ----------
     window.addEventListener('load', () => {
-      // Bootstrap Toasts инициализация
-      // Попытка автоподключения
       tryAutoConnect();
     });
   </script>
